@@ -6,6 +6,7 @@ from slowapi.errors import RateLimitExceeded
 import io
 import json
 import os
+import time
 import uuid
 from dotenv import load_dotenv
 from pydantic import BaseModel
@@ -58,12 +59,27 @@ class DocRequest(BaseModel):
 
 
 def run_ai(prompt: str) -> str:
-    try:
-        response = client.models.generate_content(model=MODEL, contents=prompt)
-        return response.text or ""
-    except Exception as e:
-        print("GEMINI ERROR:", repr(e))
-        raise HTTPException(status_code=500, detail=f"AI error: {e}")
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(model=MODEL, contents=prompt)
+            return response.text or ""
+        except Exception as e:
+            last_error = e
+            err_str = str(e)
+            is_overloaded = "503" in err_str or "UNAVAILABLE" in err_str or "overloaded" in err_str.lower()
+            if is_overloaded and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            print("GEMINI ERROR:", repr(e))
+            if is_overloaded:
+                raise HTTPException(
+                    status_code=503,
+                    detail="AI servers are temporarily busy. Please try again in a few seconds.",
+                )
+            raise HTTPException(status_code=500, detail=f"AI error: {e}")
+
+    raise HTTPException(status_code=503, detail=f"AI servers are temporarily busy: {last_error}")
 
 
 @app.get("/")
