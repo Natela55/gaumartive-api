@@ -1,10 +1,13 @@
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
 import io
 import json
 import os
 import uuid
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, UploadFile, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pypdf import PdfReader
 from google import genai
@@ -13,6 +16,10 @@ load_dotenv()
 
 app = FastAPI(title="GAUMARTIVE AI Study Hub API")
 
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -20,7 +27,7 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "https://gaumartive.vercel.app",
     ],
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=r"https://gaumartive.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -65,19 +72,27 @@ def health():
 
 
 @app.post("/upload")
-async def upload_pdf(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".pdf"):
+@limiter.limit("5/minute")
+async def upload_pdf(request: Request, file: UploadFile = File(...)):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
     raw = await file.read()
     if len(raw) > 15 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="PDF is too large (max 15 MB).")
-    reader = PdfReader(io.BytesIO(raw))
-    pages = [page.extract_text() or "" for page in reader.pages]
-    full_text = "\n\n".join(pages).strip()
 
+    try:
+        reader = PdfReader(io.BytesIO(raw))
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not read this PDF. It may be corrupted or password-protected.")
+
+    full_text = "\n\n".join(pages).strip()
     if not full_text:
-        raise HTTPException(status_code=400, detail="Could not extract text from this PDF.")
+        raise HTTPException(
+            status_code=400,
+            detail="No selectable text found in this PDF. Scanned/image-only PDFs aren't supported yet.",
+        )
 
     doc_id = str(uuid.uuid4())[:8]
     LECTURES[doc_id] = {"filename": file.filename, "text": full_text, "pages": len(pages)}
@@ -91,7 +106,8 @@ async def upload_pdf(file: UploadFile = File(...)):
 
 
 @app.post("/ask")
-def ask_lecture(req: AskRequest):
+@limiter.limit("15/minute")
+def ask_lecture(request: Request, req: AskRequest):
     doc = LECTURES.get(req.doc_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Lecture not found. Upload the PDF again.")
@@ -120,7 +136,8 @@ def ask_lecture(req: AskRequest):
 
 
 @app.post("/cheatsheet")
-def generate_cheatsheet(req: DocRequest):
+@limiter.limit("15/minute")
+def generate_cheatsheet(request: Request, req: DocRequest):
     doc = LECTURES.get(req.doc_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Lecture not found. Upload the PDF again.")
@@ -136,7 +153,8 @@ def generate_cheatsheet(req: DocRequest):
 
 
 @app.post("/quiz")
-def generate_quiz(req: DocRequest):
+@limiter.limit("15/minute")
+def generate_quiz(request: Request, req: DocRequest):
     doc = LECTURES.get(req.doc_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Lecture not found. Upload the PDF again.")
