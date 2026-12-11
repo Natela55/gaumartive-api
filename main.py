@@ -1,3 +1,4 @@
+from fastapi.responses import StreamingResponse
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -80,6 +81,24 @@ def run_ai(prompt: str) -> str:
             raise HTTPException(status_code=500, detail=f"AI error: {e}")
 
     raise HTTPException(status_code=503, detail=f"AI servers are temporarily busy: {last_error}")
+
+def stream_ai(prompt: str):
+    for attempt in range(3):
+        try:
+            stream = client.models.generate_content_stream(model=MODEL, contents=prompt)
+            for chunk in stream:
+                if chunk.text:
+                    yield chunk.text
+            return
+        except Exception as e:
+            err_str = str(e)
+            is_overloaded = "503" in err_str or "UNAVAILABLE" in err_str or "overloaded" in err_str.lower()
+            if is_overloaded and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            print("GEMINI STREAM ERROR:", repr(e))
+            yield "\n\n⚠️ AI servers are temporarily busy. Please try again in a few seconds."
+            return
 
 
 @app.get("/")
@@ -216,3 +235,57 @@ def generate_flashcards(request: Request, req: DocRequest):
     except (json.JSONDecodeError, ValueError):
         raise HTTPException(status_code=500, detail="Model returned invalid JSON. Try again.")
     return {"cards": cards}
+
+@app.post("/ask/stream")
+@limiter.limit("15/minute")
+def ask_lecture_stream(request: Request, req: AskRequest):
+    doc = LECTURES.get(req.doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Lecture not found. Upload the PDF again.")
+
+    lang_rule = "Answer in clear Georgian." if req.lang == "ge" else "Answer in clear English."
+    history_block = ""
+    if req.history:
+        recent = req.history[-6:]
+        lines = [f"{'Student' if m.role == 'user' else 'Tutor'}: {m.text}" for m in recent]
+        history_block = (
+            "--- RECENT CHAT (for context only — do NOT repeat previous answers or greet again) ---\n"
+            + "\n".join(lines)
+            + "\n\n"
+        )
+
+    prompt = (
+        f"You are a GAU university study tutor. {lang_rule}\n"
+        f"Answer ONLY the student's latest question concisely using the lecture notes below. "
+        f"Never repeat earlier answers or re-introduce the lecture if Recent Chat already exists. "
+        f"Format math with standard LaTeX ($...$ inline, $$...$$ block).\n\n"
+        f"--- LECTURE NOTES ({doc['filename']}) ---\n{doc['text'][:MAX_CHARS]}\n\n"
+        f"{history_block}"
+        f"--- LATEST QUESTION ---\n{req.question}"
+    )
+    return StreamingResponse(
+        stream_ai(prompt),
+        media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/cheatsheet/stream")
+@limiter.limit("15/minute")
+def generate_cheatsheet_stream(request: Request, req: DocRequest):
+    doc = LECTURES.get(req.doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Lecture not found. Upload the PDF again.")
+
+    lang_rule = "Write in Georgian (keep technical terms/formulas intact)." if req.lang == "ge" else "Write in English."
+    prompt = (
+        f"Create a high-yield exam cheat sheet from these lecture notes. {lang_rule}\n"
+        f"Include: 1) Core Concepts & Definitions, 2) Key Formulas / Rules, 3) Likely Midterm Traps.\n"
+        f"Keep it crisp and scannable with bullet points.\n\n"
+        f"--- LECTURE NOTES ---\n{doc['text'][:MAX_CHARS]}"
+    )
+    return StreamingResponse(
+        stream_ai(prompt),
+        media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
