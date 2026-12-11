@@ -188,3 +188,31 @@ def generate_quiz(request: Request, req: DocRequest):
     except json.JSONDecodeError:
         raise HTTPException(status_code=500, detail="Model returned invalid JSON. Try again.")
     return {"questions": questions}
+
+@app.post("/flashcards")
+@limiter.limit("15/minute")
+def generate_flashcards(request: Request, req: DocRequest):
+    doc = LECTURES.get(req.doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Lecture not found. Upload the PDF again.")
+
+    lang_rule = (
+        "Write fronts and backs in Georgian (keep technical terms/formulas intact)."
+        if req.lang == "ge"
+        else "Write fronts and backs in English."
+    )
+    prompt = (
+        f"Create 8 high-yield study flashcards from these lecture notes. {lang_rule}\n"
+        f"Format math with LaTeX ($...$ inline) and properly escape backslashes for JSON (e.g. \\\\frac).\n"
+        f"Return ONLY valid raw JSON (no markdown fences) as a list of objects with keys:\n"
+        f'[{{"front": "concise term, concept, or question", "back": "clear answer, definition, or formula"}}]\n\n'
+        f"--- LECTURE NOTES ---\n{doc['text'][:MAX_CHARS]}"
+    )
+    raw = run_ai(prompt).strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        cards = json.loads(raw)
+        if not isinstance(cards, list):
+            raise ValueError("Not a list")
+    except (json.JSONDecodeError, ValueError):
+        raise HTTPException(status_code=500, detail="Model returned invalid JSON. Try again.")
+    return {"cards": cards}
